@@ -9,7 +9,7 @@ const OpenAI = require('openai');
 const DATA_DIR = process.env.DATA_DIR || '/data';
 const TZ = process.env.TZ || 'America/Sao_Paulo';
 const MODEL = process.env.OPENAI_MODEL || 'gpt-6-luna';
-fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(DATA_DIR, { recursive: true });\nconst chromeProfile = path.join(DATA_DIR, 'whatsapp-auth', 'session');\nfor (const name of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) fs.rmSync(path.join(chromeProfile, name), { force: true });
 const stateFile = path.join(DATA_DIR, 'settings.json');
 const doneFile = path.join(DATA_DIR, 'last-summary.txt');
 const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : {};
@@ -42,7 +42,7 @@ function localTime(d) {
 }
 const client = new Client({
   authStrategy: new LocalAuth({ dataPath: path.join(DATA_DIR, 'whatsapp-auth') }),
-  puppeteer: { headless: true, executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined, args: ['--no-sandbox', '--disable-setuid-sandbox'] }
+  puppeteer: { headless: 'new', executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined, args: ['--headless=new', '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] }
 });
 
 client.on('qr', qr => {
