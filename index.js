@@ -29,7 +29,7 @@ const pairingServer = http.createServer(async (req, res) => {
     res.end(png);
   } catch (e) { res.writeHead(500); res.end('Não foi possível gerar o QR'); }
 });
-pairingServer.listen(Number(process.env.PORT || 3000), '0.0.0.0', () => console.log('Página temporária de pareamento habilitada.'));
+pairingServer.listen(3000, '0.0.0.0', () => console.log('Página temporária de pareamento habilitada na porta 3000.'));
 
 function dateKey(d = new Date()) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
