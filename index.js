@@ -10,7 +10,8 @@ const DATA_DIR = process.env.DATA_DIR || '/data';
 const TZ = process.env.TZ || 'America/Sao_Paulo';
 const MODEL = process.env.OPENAI_MODEL || 'gpt-6-luna';
 fs.mkdirSync(DATA_DIR, { recursive: true });
-const chromeProfile = path.join(DATA_DIR, 'whatsapp-auth', 'session');
+const authDataPath = path.join(DATA_DIR, 'whatsapp-auth-new-number');
+const chromeProfile = path.join(authDataPath, 'session');
 for (const name of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) fs.rmSync(path.join(chromeProfile, name), { force: true });
 const stateFile = path.join(DATA_DIR, 'settings.json');
 const doneFile = path.join(DATA_DIR, 'last-summary.txt');
@@ -43,7 +44,7 @@ function localTime(d) {
   return new Intl.DateTimeFormat('pt-BR', { timeZone: TZ, hour: '2-digit', minute: '2-digit' }).format(d);
 }
 const client = new Client({
-  authStrategy: new LocalAuth({ dataPath: path.join(DATA_DIR, 'whatsapp-auth') }),
+  authStrategy: new LocalAuth({ dataPath: authDataPath }),
   puppeteer: { headless: 'new', executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined, args: ['--headless=new', '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] }
 });
 
