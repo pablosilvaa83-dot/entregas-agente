@@ -47,12 +47,7 @@ const client = new Client({
   puppeteer: { headless: 'new', executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined, args: ['--headless=new', '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] }
 });
 
-client.on('qr', qr => {
-  console.log('WhatsApp precisa de pareamento. QR em formato de terminal:');
-  require('qrcode-terminal').generate(qr, { small: true });
-  console.log('QR_PAYLOAD:' + qr);
-});
-client.on('authenticated', () => console.log('WhatsApp autenticado'));
+client.on('qr', qr => {\n  currentQr = qr;\n  console.log('WhatsApp precisa de pareamento. O QR está disponível na página protegida de pareamento.');\n});\nclient.on('authenticated', () => console.log('WhatsApp autenticado'));
 client.on('auth_failure', e => console.error('Falha de autenticação', e));
 client.on('disconnected', reason => {
   console.error('WhatsApp desconectado', reason);
