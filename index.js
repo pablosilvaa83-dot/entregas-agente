@@ -51,7 +51,15 @@ client.on('qr', qr => {
   currentQr = qr;
   console.log('WhatsApp precisa de pareamento. O QR está disponível na página protegida de pareamento.');
 });
-client.on('authenticated', () => console.log('WhatsApp autenticado'));
+client.on('authenticated', () => {
+  console.log('WhatsApp autenticado');
+  setTimeout(async () => {
+    try { console.log('Estado do WhatsApp após autenticação:', await client.getState()); }
+    catch (e) { console.error('Falha ao consultar estado do WhatsApp', e.message); }
+  }, 30000);
+});
+client.on('loading_screen', (percent, message) => console.log('WhatsApp Web carregando:', percent, message));
+client.on('change_state', state => console.log('Estado do WhatsApp:', state));
 client.on('auth_failure', e => console.error('Falha de autenticação', e));
 client.on('disconnected', reason => {
   console.error('WhatsApp desconectado', reason);
@@ -73,9 +81,15 @@ client.on('message', async msg => {
     if (msg.fromMe) return;
     const chat = await msg.getChat();
     if (!chat.isGroup) {
-      if (msg.body.trim() === '/vincular' && !state.owner) {
-        state.owner = msg.from;
-        saveState();
+      if (msg.body.trim() === '/vincular') {
+        console.log('Comando /vincular recebido no privado.');
+        if (state.owner && state.owner !== msg.from) {
+          return privateReply(msg, 'Este agente já está vinculado a outro responsável. Fale com o administrador para trocar o vínculo.');
+        }
+        if (!state.owner) {
+          state.owner = msg.from;
+          saveState();
+        }
         await privateReply(msg, 'Número vinculado para receber os resumos. Agora envie /grupos para escolher o grupo.');
         return;
       }
