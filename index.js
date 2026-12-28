@@ -3,7 +3,9 @@ const path = require('node:path');
 const http = require('node:http');
 const QRCode = require('qrcode');
 const cron = require('node-cron');
-const { Client, LocalAuth } = require('whatsapp-web.js');
+const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
+const crypto = require('node:crypto');
+const { identifyProduct, createStockCard } = require('./stock');
 const OpenAI = require('openai');
 
 const DATA_DIR = process.env.DATA_DIR || '/data';
@@ -15,8 +17,14 @@ const chromeProfile = path.join(authDataPath, 'session');
 for (const name of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) fs.rmSync(path.join(chromeProfile, name), { force: true });
 const stateFile = path.join(DATA_DIR, 'settings.json');
 const doneFile = path.join(DATA_DIR, 'last-summary.txt');
+const stockReviewDir = path.join(DATA_DIR, 'stock-review');
+fs.mkdirSync(stockReviewDir, { recursive: true });
 const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : {};
 const saveState = () => fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+if (!state.deliveryGroupId && state.groupId) state.deliveryGroupId = state.groupId;
+if (!state.deliveryGroupName && state.groupName) state.deliveryGroupName = state.groupName;
+const getDeliveryGroupId = () => state.deliveryGroupId || state.groupId || null;
+const getDeliveryGroupName = () => state.deliveryGroupName || state.groupName || 'grupo de entregas';
 const openai = process.env.OPENAI_API_KEY ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) : null;
 let currentQr = null;
 const pairingToken = process.env.PAIRING_VIEW_TOKEN || '';
@@ -135,13 +143,112 @@ client.on('ready', async () => {
   console.log('WhatsApp conectado. Identificador:', client.info.wid._serialized);
   const groups = (await client.getChats()).filter(c => c.isGroup);
   console.log('Grupos encontrados:', JSON.stringify(groups.map(g => ({ name: g.name, id: g.id._serialized }))));
-  if (state.owner && state.groupId) console.log('Agente configurado. Resumo diário às 22h (' + TZ + ').');
-  else console.log('Configuração pendente. No privado do agente, use /vincular, /grupos e /grupo N.');
+  console.log('Grupos configurados:', JSON.stringify({
+    entregas: getDeliveryGroupName(),
+    fotos: state.stockSourceGroupName || 'pendente',
+    representantes: state.repsGroupName || 'pendente'
+  }));
+  console.log('Configuração pendente ou pronta. Use /status no privado para conferir.');
 });
 
 async function privateReply(msg, text) {
   await client.sendMessage(msg.from, text);
 }
+
+function pendingStockFile(id) {
+  return path.join(stockReviewDir, id + '.json');
+}
+
+function savePendingStock(item) {
+  const id = Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex');
+  const pending = { ...item, id, createdAt: new Date().toISOString() };
+  fs.writeFileSync(pendingStockFile(id), JSON.stringify(pending));
+  return pending;
+}
+
+function readPendingStock(id) {
+  const file = pendingStockFile(id);
+  if (!fs.existsSync(file)) return null;
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function listPendingStock() {
+  return fs.readdirSync(stockReviewDir).filter(name => name.endsWith('.json')).map(name => name.slice(0, -5));
+}
+
+async function sendStockReview(pending) {
+  if (!state.owner) {
+    console.error('Foto de estoque pendente; falta vincular o responsável.');
+    return;
+  }
+  const photo = new MessageMedia(pending.mimetype, pending.data, 'foto-estoque');
+  const suggestion = pending.productName
+    ? 'Sugestão: ' + pending.productName + (pending.packaging ? ' • ' + pending.packaging : '') + ' (confiança ' + Math.round((pending.confidence || 0) * 100) + '%).'
+    : 'Não consegui identificar o produto com segurança.';
+  const caption = suggestion + '\nConfira a foto. Para publicar, responda /aprovar ' + pending.id +
+    '. Para corrigir, responda /produto ' + pending.id + ' NOME DO PRODUTO | EMBALAGEM.';
+  await client.sendMessage(state.owner, photo, { caption });
+}
+
+async function publishStockArtwork(pending, productName, packaging) {
+  if (!state.repsGroupId) throw new Error('O grupo dos representantes ainda não foi configurado.');
+  const png = await createStockCard({
+    photoBuffer: Buffer.from(pending.data, 'base64'),
+    productName,
+    packaging: packaging || ''
+  });
+  const artwork = new MessageMedia('image/png', png.toString('base64'), 'informativo-de-estoque.png');
+  const caption = 'Informativo de estoque • ' + productName + (packaging ? ' • ' + packaging : '');
+  await client.sendMessage(state.repsGroupId, artwork, { caption });
+  fs.unlinkSync(pendingStockFile(pending.id));
+}
+
+async function publishPendingStock(msg, id, correctedName, correctedPackaging) {
+  const pending = readPendingStock(id);
+  if (!pending) return privateReply(msg, 'Não encontrei essa foto pendente. Envie /pendentes para ver a lista.');
+  const productName = correctedName || pending.productName;
+  const packaging = correctedPackaging || pending.packaging || '';
+  if (!productName) return privateReply(msg, 'Ainda preciso do nome do produto. Use /produto ' + id + ' NOME DO PRODUTO | EMBALAGEM.');
+  await publishStockArtwork(pending, productName, packaging);
+  return privateReply(msg, 'Informativo de ' + productName + ' enviado ao grupo dos representantes.');
+}
+
+async function processStockPhoto(msg, chat) {
+  if (!msg.hasMedia) return;
+  const media = await msg.downloadMedia();
+  if (!media || !media.data || !media.mimetype.startsWith('image/')) return;
+  if (!state.repsGroupId) {
+    const pending = savePendingStock({ mimetype: media.mimetype, data: media.data, productName: '', packaging: '', confidence: 0, sourceName: chat.name });
+    await sendStockReview({ ...pending, reason: 'Grupo de representantes ainda não configurado.' });
+    return;
+  }
+  if (!openai) {
+    const pending = savePendingStock({ mimetype: media.mimetype, data: media.data, productName: '', packaging: '', confidence: 0, sourceName: chat.name });
+    await sendStockReview({ ...pending, reason: 'Chave da API de IA pendente.' });
+    return;
+  }
+  const product = await identifyProduct(openai, MODEL, media, (msg.body || '').trim());
+  const pending = {
+    mimetype: media.mimetype,
+    data: media.data,
+    productName: product.product_name,
+    packaging: product.packaging,
+    confidence: product.confidence,
+    sourceName: chat.name,
+    reason: product.reason
+  };
+  if (product.product_name && product.confidence >= 0.8 && !product.multiple_products) {
+    const ready = savePendingStock(pending);
+    await publishStockArtwork(ready, product.product_name, product.packaging);
+    console.log('Informativo de estoque enviado:', product.product_name);
+    return;
+  }
+  const review = savePendingStock(pending);
+  await sendStockReview(review);
+  console.log('Foto de estoque aguardando confirmação privada:', review.id);
+}
+
+
 
 function normalizeArchiveText(value) {
   return String(value || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
@@ -235,28 +342,63 @@ client.on('message', async msg => {
       if (msg.body.trim() === '/grupos') {
         const groups = (await client.getChats()).filter(c => c.isGroup);
         const list = groups.map((g, i) => (i + 1) + '. ' + g.name).join('\n');
-        await privateReply(msg, list ? 'Grupos disponíveis:\n' + list + '\n\nEscolha com /grupo N.' : 'Não encontrei grupos. Adicione o número do agente ao grupo e tente novamente.');
+        await privateReply(msg, list
+          ? 'Grupos disponíveis:\n' + list + '\n\nConfigure com /grupo-entregas N, /grupo-fotos N e /grupo-representantes N.'
+          : 'Não encontrei grupos. Adicione o número do agente aos grupos que serão usados e tente novamente.');
         return;
       }
-      const selected = msg.body.trim().match(/^\/grupo\s+(\d+)$/);
-      if (selected) {
+      const command = msg.body.trim();
+      const routed = command.match(/^\/grupo-(entregas|fotos|representantes)\s+(\d+)$/i);
+      const legacy = command.match(/^\/grupo\s+(\d+)$/);
+      if (routed || legacy) {
+        const role = routed ? routed[1].toLowerCase() : 'entregas';
+        const index = Number(routed ? routed[2] : legacy[1]) - 1;
         const groups = (await client.getChats()).filter(c => c.isGroup);
-        const group = groups[Number(selected[1]) - 1];
+        const group = groups[index];
         if (!group) return privateReply(msg, 'Número de grupo inválido. Envie /grupos para ver a lista atual.');
-        state.groupId = group.id._serialized;
-        state.groupName = group.name;
+        if (role === 'entregas') {
+          state.deliveryGroupId = group.id._serialized;
+          state.deliveryGroupName = group.name;
+          state.groupId = group.id._serialized;
+          state.groupName = group.name;
+        } else if (role === 'fotos') {
+          state.stockSourceGroupId = group.id._serialized;
+          state.stockSourceGroupName = group.name;
+        } else {
+          state.repsGroupId = group.id._serialized;
+          state.repsGroupName = group.name;
+        }
         saveState();
-        return privateReply(msg, 'Grupo selecionado: ' + group.name + '. Vou acompanhar as mensagens e enviar o resumo escrito às 22h.');
+        return privateReply(msg, 'Grupo ' + (role === 'fotos' ? 'de recebimento das fotos' : role === 'representantes' ? 'dos representantes' : 'de entregas') + ' configurado: ' + group.name + '.');
+      }
+      if (msg.body.trim() === '/pendentes') {
+        const ids = listPendingStock();
+        return privateReply(msg, ids.length ? 'Fotos aguardando confirmação: ' + ids.join(', ') : 'Não há fotos aguardando confirmação.');
+      }
+      const approval = msg.body.trim().match(/^\/aprovar\s+([a-z0-9-]+)$/i);
+      if (approval) return publishPendingStock(msg, approval[1]);
+      const correction = msg.body.trim().match(/^\/produto\s+([a-z0-9-]+)\s+(.+)$/i);
+      if (correction) {
+        const details = correction[2].split('|').map(value => value.trim());
+        return publishPendingStock(msg, correction[1], details[0], details[1] || '');
       }
       if (msg.body.trim() === '/status') {
-        return privateReply(msg, 'Status: ' + (state.groupId ? 'grupo ' + state.groupName : 'falta escolher grupo') + '; resumo diário às 22h, horário de São Paulo; IA ' + (openai ? 'configurada' : 'aguardando OPENAI_API_KEY') + '.');
+        return privateReply(msg, 'Entregas: ' + (getDeliveryGroupName()) +
+          '; fotos: ' + (state.stockSourceGroupName || 'pendente') +
+          '; representantes: ' + (state.repsGroupName || 'pendente') +
+          '; resumo por caminhão às 22h (São Paulo); IA ' + (openai ? 'configurada' : 'aguardando chave da API') + '.');
       }
       if (msg.body.trim() === '/ajuda') {
-        return privateReply(msg, 'Comandos: /vincular, /grupos, /grupo N, /status. Para pesquisar ocorrências, escreva sua pergunta aqui. O resumo chega às 22h.');
+        return privateReply(msg, 'Comandos: /vincular, /grupos, /grupo-entregas N, /grupo-fotos N, /grupo-representantes N, /status, /pendentes, /aprovar ID, /produto ID NOME | EMBALAGEM. Perguntas sobre ocorrências podem ser feitas neste privado.');
       }
       return answerPrivateQuestion(msg);
     }
-    if (!state.groupId || chat.id._serialized !== state.groupId) return;
+    if (state.stockSourceGroupId && chat.id._serialized === state.stockSourceGroupId) {
+      await processStockPhoto(msg, chat);
+      return;
+    }
+    const deliveryId = getDeliveryGroupId();
+    if (!deliveryId || chat.id._serialized !== deliveryId) return;
     const timestamp = new Date((msg.timestamp || Math.floor(Date.now() / 1000)) * 1000);
     const contact = await msg.getContact();
     const truck = contact.name || contact.shortName || contact.pushname || contact.number || 'Caminhão não identificado';
@@ -312,15 +454,17 @@ client.on('message', async msg => {
 
 async function sendDailySummary() {
   const today = dateKey();
-  if (!state.owner || !state.groupId) {
-    console.log('Resumo não enviado: agente ainda não vinculado a um responsável e grupo.');
+  const deliveryId = getDeliveryGroupId();
+  const deliveryName = getDeliveryGroupName();
+  if (!state.owner || !deliveryId) {
+    console.log('Resumo não enviado: agente ainda não vinculado a um responsável e grupo de entregas.');
     return;
   }
   if (fs.existsSync(doneFile) && fs.readFileSync(doneFile, 'utf8').trim() === today) return;
   const file = dayFile(today);
   const entries = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(s => JSON.parse(s)) : [];
   if (!entries.length) {
-    await client.sendMessage(state.owner, 'Fechamento de entregas • ' + today + '\nNenhuma mensagem foi registrada hoje no grupo ' + state.groupName + '.');
+    await client.sendMessage(state.owner, 'Fechamento de entregas • ' + today + '\nNenhuma mensagem foi registrada hoje no grupo ' + deliveryName + '.');
     fs.writeFileSync(doneFile, today);
     return;
   }
@@ -343,7 +487,7 @@ async function sendDailySummary() {
   const answer = await openai.responses.create({
     model: MODEL, store: false,
     instructions: 'Você é um analista de ocorrências de entregas. Faça o resumo escrito em português brasileiro, separado por caminhão usando o nome e a placa registrados para quem enviou as mensagens. Para cada caminhão, indique entregas concluídas, ocorrências confirmadas, pendências e ações de acompanhamento. Considere atraso, endereço incorreto, cliente ausente, falta ou troca de produto, avaria, devolução e problemas de veículo. Não invente dados nem trate conversa sem evidência como ocorrência. Cite horário e detalhes do item/cliente quando estiverem nas mensagens. Seja claro e conciso. Se não houver ocorrência, diga isso para aquele caminhão.',
-    input: 'Data local: ' + today + '\nGrupo: ' + state.groupName + '\nMensagens agrupadas por caminhão:\n' + transcript
+    input: 'Data local: ' + today + '\nGrupo: ' + deliveryName + '\nMensagens agrupadas por caminhão:\n' + transcript
   });
   await client.sendMessage(state.owner, 'RESUMO DE ENTREGAS • ' + today + '\n' + answer.output_text);
   fs.writeFileSync(doneFile, today);
