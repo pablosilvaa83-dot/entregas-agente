@@ -1,5 +1,5 @@
 const fs = require('node:fs');
-const path = require('node:path');
+const path = require('node:path');\nconst http = require('node:http');\nconst QRCode = require('qrcode');
 const cron = require('node-cron');
 const { Client, LocalAuth } = require('whatsapp-web.js');
 const OpenAI = require('openai');
@@ -12,7 +12,7 @@ const stateFile = path.join(DATA_DIR, 'settings.json');
 const doneFile = path.join(DATA_DIR, 'last-summary.txt');
 const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : {};
 const saveState = () => fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
-const openai = process.env.OPENAI_API_KEY ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) : null;
+const openai = process.env.OPENAI_API_KEY ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) : null;\nlet currentQr = null;\nconst pairingToken = process.env.PAIRING_VIEW_TOKEN || '';\nconst pairingServer = http.createServer(async (req, res) => {\n  const expected = '/pair/' + pairingToken;\n  if (!pairingToken || req.url !== expected) { res.writeHead(404, { 'Cache-Control': 'no-store' }); return res.end('Não encontrado'); }\n  if (!currentQr) { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end('O WhatsApp já foi conectado ou está gerando um novo QR. Atualize esta página em alguns segundos.'); }\n  try {\n    const png = await QRCode.toBuffer(currentQr, { width: 720, margin: 3, errorCorrectionLevel: 'M' });\n    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store, max-age=0' });\n    res.end(png);\n  } catch (e) { res.writeHead(500); res.end('Não foi possível gerar o QR'); }\n});\npairingServer.listen(Number(process.env.PORT || 3000), '0.0.0.0', () => console.log('Página temporária de pareamento habilitada.'));
 
 function dateKey(d = new Date()) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
