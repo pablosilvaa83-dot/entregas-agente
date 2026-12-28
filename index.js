@@ -469,7 +469,7 @@ async function sendDailySummary() {
     return;
   }
   if (!openai) {
-    await client.sendMessage(state.owner, 'Fechamento de entregas • ' + today + '\nRecebi ' + entries.length + ' mensagens no grupo ' + state.groupName + ', mas a análise de IA ainda não está ligada. Configure OPENAI_API_KEY no Railway para receber o resumo classificado.');
+    await client.sendMessage(state.owner, 'Fechamento de entregas • ' + today + '\nRecebi ' + entries.length + ' mensagens no grupo ' + deliveryName + ', mas a análise de IA ainda não está ligada. Configure OPENAI_API_KEY no Railway para receber o resumo classificado.');
     return;
   }
   const byTruck = new Map();
