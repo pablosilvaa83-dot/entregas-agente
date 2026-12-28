@@ -48,6 +48,71 @@ const client = new Client({
   puppeteer: { headless: 'new', executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined, args: ['--headless=new', '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] }
 });
 
+const pendingReminders = new Map();
+
+function clearRemindersForResponse(senderId) {
+  for (const [key, pending] of pendingReminders) {
+    if (key !== senderId) {
+      clearTimeout(pending.timer);
+      pendingReminders.delete(key);
+      console.log('Alerta de 6 minutos cancelado após mensagem de outro participante.');
+    }
+  }
+}
+
+function isTruckSender(label) {
+  const value = String(label || '');
+  const hasPlate = /\b[A-Z]{3}[- ]?(?:[0-9][A-Z0-9][0-9]{2}|[0-9]{4})\b/i.test(value);
+  return hasPlate || /caminh|carreta|truck|motorista|toco|van/i.test(value);
+}
+
+function fallbackOccurrenceCheck(record) {
+  const value = [record.text, record.mediaNote].filter(Boolean).join(' ').toLowerCase();
+  return /(ocorr[eê]ncia|problema|ajuda|socorro|atras|faltou|falta|avaria|danific|devolu|recus|cliente.{0,24}(ausente|n[aã]o)|n[aã]o recebeu|n[aã]o entreg|endere[cç]o|troca|quebrou|quebrada|preciso de (apoio|ajuda)|aguardando retorno|sem retorno)/i.test(value);
+}
+
+async function isOccurrenceOrHelp(record) {
+  const text = [record.text, record.mediaNote].filter(Boolean).join('\n').trim();
+  if (!text) return false;
+  if (!openai) return fallbackOccurrenceCheck(record);
+  try {
+    const result = await openai.responses.create({
+      model: MODEL,
+      store: false,
+      instructions: 'Responda apenas SIM ou NAO. Marque SIM somente se esta mensagem de motorista relatar uma ocorrência de entrega ou pedir ajuda/retorno de uma pessoa. Mensagens neutras, confirmações de entrega concluída e conversas sem pedido de ação devem ser NAO.',
+      input: 'Caminhão: ' + record.truck + '\nMensagem: ' + text
+    });
+    return /^\s*sim\b/i.test((result.output_text || '').trim());
+  } catch (e) {
+    console.error('Falha ao classificar mensagem para alerta', e.message);
+    return fallbackOccurrenceCheck(record);
+  }
+}
+
+function startSixMinuteReminder(record) {
+  if (!record.senderId || !record.groupId || !isTruckSender(record.truck) || pendingReminders.has(record.senderId)) return;
+  const pending = { ...record, timer: null };
+  pending.timer = setTimeout(async () => {
+    if (pendingReminders.get(record.senderId) !== pending) return;
+    try {
+      let contact = null;
+      try { contact = await client.getContactById(record.senderId); } catch {}
+      const mentionId = contact?.id?.user || (record.senderId.includes('@') ? record.senderId.split('@')[0] : '');
+      const mention = mentionId ? '@' + mentionId : record.truck;
+      const excerpt = (record.text || record.mediaNote || 'Anexo enviado').slice(0, 160);
+      const body = mention + ' ⏱️ Já se passaram 6 minutos sem resposta à ocorrência/pedido do caminhão ' + record.truck + '. Mensagem: ' + excerpt;
+      if (contact && mentionId) await client.sendMessage(record.groupId, body, { mentions: [contact] });
+      else await client.sendMessage(record.groupId, body);
+      console.log('Alerta de 6 minutos enviado para:', record.truck);
+    } catch (e) {
+      console.error('Falha ao enviar alerta de 6 minutos', e.message);
+    } finally {
+      if (pendingReminders.get(record.senderId) === pending) pendingReminders.delete(record.senderId);
+    }
+  }, 6 * 60 * 1000);
+  pendingReminders.set(record.senderId, pending);
+}
+
 client.on('qr', qr => {
   currentQr = qr;
   console.log('WhatsApp precisa de pareamento. O QR está disponível na página protegida de pareamento.');
@@ -77,6 +142,78 @@ client.on('ready', async () => {
 async function privateReply(msg, text) {
   await client.sendMessage(msg.from, text);
 }
+
+function normalizeArchiveText(value) {
+  return String(value || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
+function dateFromQuestion(question) {
+  const iso = String(question).match(/\b(20\d{2})-(\d{2})-(\d{2})\b/);
+  if (iso) return iso[1] + '-' + iso[2] + '-' + iso[3];
+  const br = String(question).match(/\b(\d{1,2})[\/. -](\d{1,2})[\/. -](\d{2,4})\b/);
+  if (br) {
+    const year = br[3].length === 2 ? '20' + br[3] : br[3];
+    return year + '-' + br[2].padStart(2, '0') + '-' + br[1].padStart(2, '0');
+  }
+  if (normalizeArchiveText(question).includes('ontem')) return dateKey(new Date(Date.now() - 24 * 60 * 60 * 1000));
+  if (normalizeArchiveText(question).includes('hoje')) return dateKey();
+  return null;
+}
+
+function recordsForQuestion(question) {
+  const directory = path.join(DATA_DIR, 'messages');
+  if (!fs.existsSync(directory)) return [];
+  const targetDate = dateFromQuestion(question);
+  const stop = new Set(['veja','teve','tinha','houve','alguma','algum','ocorrencia','ocorrencias','com','qual','quais','quando','onde','como','dia','data','cliente','item','itens','caminhao','caminhoes','para','por','favor','sobre','isso','aquele','aquela','tem','foi','sao','era','que','uma','uns','dos','das','nos','nas']);
+  const terms = (normalizeArchiveText(question).replace(/\b\d{1,2}[\/. -]\d{1,2}[\/. -]\d{2,4}\b/g, ' ').replace(/\b20\d{2}-\d{2}-\d{2}\b/g, ' ').match(/[a-z0-9]{3,}/g) || []).filter(term => !stop.has(term));
+  const files = fs.readdirSync(directory).filter(name => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)).sort();
+  let entries = [];
+  for (const name of files) {
+    const date = name.slice(0, 10);
+    if (targetDate && date !== targetDate) continue;
+    const lines = fs.readFileSync(path.join(directory, name), 'utf8').split('\n').filter(Boolean);
+    for (const line of lines) {
+      try {
+        const item = JSON.parse(line);
+        const haystack = normalizeArchiveText([item.truck, item.sender, item.text, item.mediaNote].filter(Boolean).join(' '));
+        if (!targetDate && terms.length && !terms.some(term => haystack.includes(term))) continue;
+        entries.push({ ...item, archiveDate: date });
+      } catch {}
+    }
+  }
+  if (targetDate && terms.length) {
+    const matches = entries.filter(item => {
+      const haystack = normalizeArchiveText([item.truck, item.sender, item.text, item.mediaNote].filter(Boolean).join(' '));
+      return terms.some(term => haystack.includes(term));
+    });
+    if (matches.length) entries = matches;
+  }
+  if (!targetDate && !terms.length) entries = entries.slice(-100);
+  return entries.slice(-200);
+}
+
+async function answerPrivateQuestion(msg) {
+  if (!openai) return privateReply(msg, 'Ainda não consigo pesquisar as ocorrências: falta configurar a chave da API de IA no Railway.');
+  const entries = recordsForQuestion(msg.body);
+  if (!entries.length) {
+    const day = dateFromQuestion(msg.body);
+    return privateReply(msg, day
+      ? 'Não encontrei mensagens arquivadas do grupo em ' + day + '. Só consigo pesquisar mensagens capturadas depois que o agente for ativado no grupo.'
+      : 'Ainda não encontrei mensagens arquivadas que correspondam à consulta.');
+  }
+  const transcript = entries.map(item =>
+    '[' + item.archiveDate + ' ' + (item.time || '') + '] Caminhão/placa: ' + (item.truck || item.sender || 'não identificado') +
+    ': ' + (item.text || '(sem texto)') +
+    (item.mediaNote ? ' [Anexo: ' + item.mediaNote + ']' : item.media ? ' [anexo sem análise]' : '')
+  ).join('\n');
+  const answer = await openai.responses.create({
+    model: MODEL,
+    store: false,
+    instructions: 'Responda em português brasileiro, usando somente as mensagens arquivadas abaixo. Responda à pergunta do responsável sobre ocorrências por data, caminhão/placa, item ou cliente. Cite data, horário e caminhão/placa quando aparecerem. Não invente dados; se as mensagens não confirmarem a ocorrência, diga que não encontrou evidência. O histórico começa somente quando o agente passou a registrar o grupo.',
+    input: 'Pergunta: ' + msg.body + '\nMensagens arquivadas:\n' + transcript
+  });
+  return privateReply(msg, answer.output_text || 'Não encontrei uma resposta nas mensagens arquivadas.');
+}
 client.on('message', async msg => {
   try {
     if (msg.fromMe) return;
@@ -94,10 +231,7 @@ client.on('message', async msg => {
         await privateReply(msg, 'Número vinculado para receber os resumos. Agora envie /grupos para escolher o grupo.');
         return;
       }
-      if (!state.owner || msg.from !== state.owner) {
-        await privateReply(msg, 'Este agente ainda não está vinculado ao responsável. O responsável deve enviar /vincular primeiro.');
-        return;
-      }
+      if (!state.owner || msg.from !== state.owner) return;
       if (msg.body.trim() === '/grupos') {
         const groups = (await client.getChats()).filter(c => c.isGroup);
         const list = groups.map((g, i) => (i + 1) + '. ' + g.name).join('\n');
@@ -118,16 +252,21 @@ client.on('message', async msg => {
         return privateReply(msg, 'Status: ' + (state.groupId ? 'grupo ' + state.groupName : 'falta escolher grupo') + '; resumo diário às 22h, horário de São Paulo; IA ' + (openai ? 'configurada' : 'aguardando OPENAI_API_KEY') + '.');
       }
       if (msg.body.trim() === '/ajuda') {
-        return privateReply(msg, 'Comandos: /vincular, /grupos, /grupo N, /status. O fechamento é enviado diariamente às 22h.');
+        return privateReply(msg, 'Comandos: /vincular, /grupos, /grupo N, /status. Para pesquisar ocorrências, escreva sua pergunta aqui. O resumo chega às 22h.');
       }
-      return;
+      return answerPrivateQuestion(msg);
     }
     if (!state.groupId || chat.id._serialized !== state.groupId) return;
     const timestamp = new Date((msg.timestamp || Math.floor(Date.now() / 1000)) * 1000);
+    const contact = await msg.getContact();
+    const truck = contact.name || contact.shortName || contact.pushname || contact.number || 'Caminhão não identificado';
     const record = {
       at: timestamp.toISOString(),
       time: localTime(timestamp),
-      sender: (await msg.getContact()).pushname || 'Participante',
+      sender: truck,
+      truck,
+      senderId: msg.author || contact.id?._serialized || '',
+      groupId: chat.id._serialized,
       text: (msg.body || '').trim(),
       type: msg.type,
       media: Boolean(msg.hasMedia)
@@ -164,6 +303,8 @@ client.on('message', async msg => {
       record.mediaNote = 'Anexo recebido; análise visual/áudio aguardando chave da API.';
     }
     fs.appendFileSync(dayFile(dateKey(timestamp)), JSON.stringify(record) + '\n');
+    clearRemindersForResponse(record.senderId);
+    if (await isOccurrenceOrHelp(record)) startSixMinuteReminder(record);
   } catch (e) {
     console.error('Falha ao processar mensagem', e.message);
   }
@@ -187,11 +328,22 @@ async function sendDailySummary() {
     await client.sendMessage(state.owner, 'Fechamento de entregas • ' + today + '\nRecebi ' + entries.length + ' mensagens no grupo ' + state.groupName + ', mas a análise de IA ainda não está ligada. Configure OPENAI_API_KEY no Railway para receber o resumo classificado.');
     return;
   }
-  const transcript = entries.map(m => '[' + m.time + '] ' + m.sender + ': ' + (m.text || '(sem texto)') + (m.mediaNote ? ' [Anexo: ' + m.mediaNote + ']' : m.media ? ' [anexo sem transcrição]' : '')).join('\n');
+  const byTruck = new Map();
+  for (const item of entries) {
+    const truck = item.truck || item.sender || 'Caminhão não identificado';
+    if (!byTruck.has(truck)) byTruck.set(truck, []);
+    byTruck.get(truck).push(item);
+  }
+  const transcript = Array.from(byTruck.entries()).map(([truck, items]) =>
+    'CAMINHÃO/PLACA: ' + truck + '\n' + items.map(m =>
+      '[' + m.time + '] ' + (m.text || '(sem texto)') +
+      (m.mediaNote ? ' [Anexo: ' + m.mediaNote + ']' : m.media ? ' [anexo sem análise]' : '')
+    ).join('\n')
+  ).join('\n\n');
   const answer = await openai.responses.create({
     model: MODEL, store: false,
-    instructions: 'Você é um analista de ocorrências de entregas. Resuma as mensagens do grupo em português brasileiro para o responsável da operação. Considere atrasos, endereço incorreto, cliente ausente, falta ou troca de produto, avaria, devolução, problemas de veículo, comprovantes e entregas concluídas. Separe ocorrências confirmadas, pendências e itens que precisam de acompanhamento. Não invente dados nem trate conversa sem evidência como ocorrência. Cite horário e pessoa apenas quando ajudar a localizar. Seja claro e conciso. Se não houver problema, diga isso.',
-    input: 'Data local: ' + today + '\nGrupo: ' + state.groupName + '\nMensagens do dia:\n' + transcript
+    instructions: 'Você é um analista de ocorrências de entregas. Faça o resumo escrito em português brasileiro, separado por caminhão usando o nome e a placa registrados para quem enviou as mensagens. Para cada caminhão, indique entregas concluídas, ocorrências confirmadas, pendências e ações de acompanhamento. Considere atraso, endereço incorreto, cliente ausente, falta ou troca de produto, avaria, devolução e problemas de veículo. Não invente dados nem trate conversa sem evidência como ocorrência. Cite horário e detalhes do item/cliente quando estiverem nas mensagens. Seja claro e conciso. Se não houver ocorrência, diga isso para aquele caminhão.',
+    input: 'Data local: ' + today + '\nGrupo: ' + state.groupName + '\nMensagens agrupadas por caminhão:\n' + transcript
   });
   await client.sendMessage(state.owner, 'RESUMO DE ENTREGAS • ' + today + '\n' + answer.output_text);
   fs.writeFileSync(doneFile, today);
