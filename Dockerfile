@@ -5,6 +5,7 @@ ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev
-COPY index.js ./
+COPY index.js stock.js ./
+COPY assets ./assets
 ENV NODE_ENV=production
 CMD ["node", "index.js"]
